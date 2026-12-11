@@ -1,0 +1,27 @@
+# EchoCall Crew runner: a computer for the bots of one Crew workspace.
+# Licensed under the Apache License, Version 2.0.
+FROM node:22-bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      git curl ca-certificates python3 python3-pip python3-venv build-essential \
+      jq zip unzip less procps openssh-client \
+      chromium fonts-liberation fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --home-dir /work --shell /bin/bash crew \
+ && echo 'export PATH="/work/.npm-global/bin:/work/.local/bin:$PATH"' > /etc/profile.d/crew-path.sh
+
+COPY runner.mjs /opt/crew/runner.mjs
+
+# The runner itself runs as root so commands (as crew) cannot read its token;
+# the bots work in /work, which survives restarts in the crew-work volume.
+# Commands run in a login shell, which resets PATH from /etc/profile: crew-path.sh above
+# puts the folders of `npm i -g` and `pip install --user` back on it.
+ENV CREW_WORKDIR=/work \
+    CREW_RUN_AS=crew \
+    CREW_IN_DOCKER=1 \
+    NPM_CONFIG_PREFIX=/work/.npm-global \
+    PATH=/work/.npm-global/bin:/work/.local/bin:$PATH
+
+VOLUME /work
+CMD ["node", "/opt/crew/runner.mjs"]
