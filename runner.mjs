@@ -9,7 +9,7 @@ import { chown, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/p
 import os from 'node:os'
 import path from 'node:path'
 
-const VERSION = '0.3.1'
+const VERSION = '0.3.2'
 const MAX_READ = 400_000
 const CHUNK = 32_000
 
@@ -299,15 +299,25 @@ async function startBrowser() {
         }, 30_000)
     })
     const on = (method, fn) => listeners.set(method, [...(listeners.get(method) ?? []), fn])
-    const b = { child, ws, send, on, loading: false, loaded: [], idle: null }
-    on('Page.frameStartedLoading', () => (b.loading = true))
-    on('Page.loadEventFired', () => {
+    const b = { child, ws, send, on, loading: false, loaded: [], idle: null, main: null }
+    // Only the page itself loads, not its iframes. A page that changes its address by script
+    // (history.pushState, as most web apps do) starts and stops loading without a load event, so
+    // the stop ends the wait as well; otherwise every later step would wait the full ten seconds.
+    const done = () => {
         b.loading = false
         for (const fn of b.loaded.splice(0)) fn()
+    }
+    on('Page.frameStartedLoading', (p) => {
+        if (!b.main || p.frameId === b.main) b.loading = true
     })
+    on('Page.frameStoppedLoading', (p) => {
+        if (p.frameId === b.main) done()
+    })
+    on('Page.loadEventFired', done)
     // A dialog would freeze the page: notices are closed, questions answered with no.
     on('Page.javascriptDialogOpening', (d) => void send('Page.handleJavaScriptDialog', { accept: d.type === 'alert' || d.type === 'beforeunload' }).catch(() => {}))
     await send('Page.enable')
+    b.main = (await send('Page.getFrameTree')).frameTree?.frame?.id ?? null
     await send('Emulation.setDeviceMetricsOverride', { ...VIEW, deviceScaleFactor: 1, mobile: false })
     // New tabs and windows would be out of sight: they open in this one.
     await send('Page.addScriptToEvaluateOnNewDocument', {
