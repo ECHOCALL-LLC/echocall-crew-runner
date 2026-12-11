@@ -4,14 +4,23 @@
 // Copyright 2026 EchoCall. Licensed under the Apache License, Version 2.0.
 
 import { spawn, spawnSync } from 'node:child_process'
+import { createHash, createPublicKey, verify as verifySignature } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { chown, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, chown, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-const VERSION = '0.3.2'
+const VERSION = '0.4.0'
 const MAX_READ = 400_000
 const CHUNK = 32_000
+
+// Updates: Crew Cloud names the newest runner; a newer one is taken only with a valid signature
+// of this key (minisign, the key that also signs the EchoCall Crew app's updates).
+const UPDATE_KEY = 'RWSPZ0AOUcq/6kS6QPa+1FuXS9bzhgaTF8wTz1fMRNHvHRNtPGBLcrLN'
+const UPDATE_MAX_BYTES = 2_000_000
+const UPDATE_TRIES = 3
+const UPDATE_RETRY_MS = 6 * 60 * 60_000
+const UPDATE_OK_AFTER_MS = 2 * 60_000
 
 function arg(name) {
     const i = process.argv.indexOf(`--${name}`)
@@ -23,9 +32,14 @@ const token = arg('token') ?? process.env.CREW_RUNNER_TOKEN ?? ''
 const inDocker = process.env.CREW_IN_DOCKER === '1' || existsSync('/.dockerenv')
 const workdir = path.resolve(arg('workdir') ?? process.env.CREW_WORKDIR ?? (inDocker ? '/work' : 'crew-work'))
 const runAs = process.env.CREW_RUN_AS ?? ''
+const autoUpdate = process.env.CREW_RUNNER_AUTO_UPDATE !== '0' && !process.argv.includes('--no-auto-update')
+// Root's own folder in the container, outside /work, where commands could write.
+const updateDir = path.resolve(process.env.CREW_UPDATE_DIR ?? (inDocker ? '/var/lib/crew-runner' : path.join(os.homedir(), '.echocall-crew-runner')))
+// Set by the runner that started this one as its update.
+const handedOff = globalThis.__crewRunner?.handedTo === VERSION
 
 if (!url || !/^crr_[A-Za-z0-9_-]{43}$/.test(token)) {
-    console.error('Usage: node runner.mjs --url <Crew Cloud URL> --token <crr_... token from the app>')
+    console.error('Usage: node runner.mjs --url <Crew Cloud URL> --token <crr_... token from the app> [--workdir <folder>] [--no-auto-update]')
     process.exit(2)
 }
 // Commands never see the token.
@@ -94,6 +108,195 @@ function fatal() {
         return new Promise(() => {})
     }
     process.exit(3)
+}
+
+/* ---------- updates ---------- */
+
+/** a > b for versions like 1.2.3. */
+function newer(a, b) {
+    const pa = String(a).split('.').map(Number)
+    const pb = String(b).split('.').map(Number)
+    if (pa.length !== 3 || pb.length !== 3 || [...pa, ...pb].some((n) => !Number.isInteger(n) || n < 0)) return false
+    for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] > pb[i]
+    return false
+}
+
+/**
+ * Checks a runner file against its signature (a minisign signature file in base64, as `tauri signer sign`
+ * writes it) and UPDATE_KEY; the signed comment must name runner.mjs. Returns the file's version or throws.
+ */
+function verifiedVersion(bytes, sigText) {
+    const pub = Buffer.from(UPDATE_KEY, 'base64')
+    const lines = Buffer.from(String(sigText).trim(), 'base64').toString('utf8').split('\n')
+    const sig = Buffer.from(lines[1]?.trim() ?? '', 'base64')
+    const trusted = (lines[2] ?? '').replace(/\r$/, '')
+    const global = Buffer.from(lines[3]?.trim() ?? '', 'base64')
+    if (pub.length !== 42 || sig.length !== 74 || global.length !== 64 || !trusted.startsWith('trusted comment: ')) throw new Error('the signature is malformed')
+    if (!sig.subarray(2, 10).equals(pub.subarray(2, 10))) throw new Error('it is signed with another key')
+    const alg = sig.subarray(0, 2).toString('latin1')
+    if (alg !== 'ED' && alg !== 'Ed') throw new Error('the signature uses an unknown algorithm')
+    const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), pub.subarray(10)]), format: 'der', type: 'spki' })
+    const message = alg === 'ED' ? createHash('blake2b512').update(bytes).digest() : bytes
+    if (!verifySignature(null, message, key, sig.subarray(10))) throw new Error('the signature does not match the file')
+    const comment = trusted.slice('trusted comment: '.length)
+    if (!verifySignature(null, Buffer.concat([sig.subarray(10), Buffer.from(comment, 'utf8')]), key, global)) throw new Error('the signed comment does not match')
+    if (!/(^|\s)file:runner\.mjs(\s|$)/.test(comment)) throw new Error('the signature is not for runner.mjs')
+    const version = /^const VERSION = '(\d+\.\d+\.\d+)'$/m.exec(bytes.toString('utf8'))?.[1]
+    if (!version) throw new Error('the file names no version')
+    return version
+}
+
+/** What is known about the stored update: its version, starts without reaching "ok", and when it last failed. */
+async function readState() {
+    try {
+        const s = JSON.parse(await readFile(path.join(updateDir, 'state.json'), 'utf8'))
+        return { version: String(s.version ?? ''), tries: Number(s.tries) || 0, ok: s.ok === true, failedAt: Number(s.failedAt) || 0 }
+    } catch {
+        return { version: '', tries: 0, ok: false, failedAt: 0 }
+    }
+}
+
+async function writeState(state) {
+    const tmp = path.join(updateDir, `.state.${process.pid}`)
+    await writeFile(tmp, JSON.stringify(state), { mode: 0o600 })
+    await rename(tmp, path.join(updateDir, 'state.json'))
+}
+
+async function clearStore() {
+    for (const f of ['runner.mjs', 'runner.mjs.sig', 'state.json']) await rm(path.join(updateDir, f), { force: true }).catch(() => {})
+}
+
+async function store(bytes, sig, version) {
+    await mkdir(updateDir, { recursive: true, mode: 0o700 })
+    if (process.platform !== 'win32') await chmod(updateDir, 0o700)
+    for (const [name, data] of [['runner.mjs', bytes], ['runner.mjs.sig', sig]]) {
+        const tmp = path.join(updateDir, `.${name}.${process.pid}`)
+        await writeFile(tmp, data, { mode: 0o600 })
+        await rename(tmp, path.join(updateDir, name))
+    }
+    await writeState({ version, tries: 0, ok: false, failedAt: 0 })
+}
+
+/** The stored update, if it is valid, newer than this runner and not failing to start. */
+async function storedUpdate() {
+    if (!autoUpdate || handedOff) return null
+    let bytes, sig
+    try {
+        bytes = await readFile(path.join(updateDir, 'runner.mjs'))
+        sig = await readFile(path.join(updateDir, 'runner.mjs.sig'), 'utf8')
+    } catch {
+        return null
+    }
+    let version
+    try {
+        version = verifiedVersion(bytes, sig)
+    } catch (e) {
+        console.warn(`The stored runner update is not used and is removed: ${e.message}.`)
+        await clearStore()
+        return null
+    }
+    // This runner is newer itself, e.g. after the app or the image brought a new one.
+    if (!newer(version, VERSION)) {
+        await clearStore()
+        return null
+    }
+    const state = await readState()
+    const same = state.version === version
+    if (same && state.failedAt && Date.now() - state.failedAt < UPDATE_RETRY_MS) {
+        console.warn(`Runner ${version} did not start properly before; staying on ${VERSION} for now.`)
+        return null
+    }
+    if (same && !state.ok && state.tries >= UPDATE_TRIES) {
+        await writeState({ version, tries: 0, ok: false, failedAt: Date.now() }).catch(() => {})
+        console.warn(`Runner ${version} stopped ${UPDATE_TRIES} times before it was running; staying on ${VERSION} for now.`)
+        return null
+    }
+    return { bytes, version }
+}
+
+async function download(file) {
+    const res = await fetch(`${url}/runner-setup/${file}`, { signal: AbortSignal.timeout(60_000) })
+    if (!res.ok || !res.body) throw new Error(`${file}: HTTP ${res.status}`)
+    if (Number(res.headers.get('content-length') ?? 0) > UPDATE_MAX_BYTES) throw new Error(`${file} is too large`)
+    const chunks = []
+    let size = 0
+    for await (const chunk of res.body) {
+        size += chunk.length
+        if (size > UPDATE_MAX_BYTES) throw new Error(`${file} is too large`)
+        chunks.push(chunk)
+    }
+    return Buffer.concat(chunks)
+}
+
+const update = { ready: null, busy: false, tried: '', triedAt: 0 }
+
+/** Crew Cloud names its newest runner with every answer; a newer one is fetched, checked and stored. */
+function noticeLatest(latest) {
+    if (!autoUpdate || !latest || update.busy || !newer(latest, VERSION)) return
+    if (update.ready && !newer(latest, update.ready.version)) return
+    if (latest === update.tried && Date.now() - update.triedAt < UPDATE_RETRY_MS) return
+    update.busy = true
+    update.tried = latest
+    update.triedAt = Date.now()
+    fetchUpdate(latest)
+        .then((ready) => (update.ready = ready), (e) => console.warn(`Runner ${latest} is not used: ${e.message}.`))
+        .finally(() => (update.busy = false))
+}
+
+async function fetchUpdate(latest) {
+    const failedRecently = (state, version) => state.version === version && state.failedAt && Date.now() - state.failedAt < UPDATE_RETRY_MS
+    if (failedRecently(await readState(), latest)) throw new Error('it did not start properly before; trying again later')
+    const [bytes, sig] = await Promise.all([download('runner.mjs'), download('runner.mjs.sig')])
+    const version = verifiedVersion(bytes, sig.toString('utf8'))
+    if (!newer(version, VERSION)) throw new Error(`the file is ${version}, not newer than ${VERSION}`)
+    if (failedRecently(await readState(), version)) throw new Error('it did not start properly before; trying again later')
+    await store(bytes, sig, version)
+    console.log(`Runner ${version} is ready; this computer switches to it once no job runs and the browser is closed.`)
+    return { bytes, version }
+}
+
+function onSignal() {
+    closeBrowser()
+    process.exit(0)
+}
+
+/**
+ * Starts the checked update in this process: it reads the same arguments and the key, which goes back into the
+ * environment for it (the new runner removes it again before any command runs). If it does not start, this one goes on.
+ */
+async function handOff(next) {
+    const state = await readState()
+    const tries = state.version === next.version && !state.ok ? state.tries + 1 : 1
+    try {
+        // Counted before the start, so a version that takes the process down is not started forever.
+        await writeState({ version: next.version, tries, ok: false, failedAt: 0 })
+    } catch (e) {
+        console.warn(`Runner ${next.version} is not used: ${updateDir} cannot be written (${e.message}).`)
+        return false
+    }
+    console.log(`Switching from runner ${VERSION} to ${next.version}.`)
+    process.off('SIGTERM', onSignal)
+    process.off('SIGINT', onSignal)
+    process.env.CREW_RUNNER_TOKEN = token
+    globalThis.__crewRunner = { handedTo: next.version }
+    try {
+        await import(`data:text/javascript;base64,${next.bytes.toString('base64')}`)
+        return true
+    } catch (e) {
+        delete process.env.CREW_RUNNER_TOKEN
+        globalThis.__crewRunner = undefined
+        process.on('SIGTERM', onSignal)
+        process.on('SIGINT', onSignal)
+        await writeState({ version: next.version, tries: 0, ok: false, failedAt: Date.now() }).catch(() => {})
+        console.error(`Runner ${next.version} did not start (${String(e?.message ?? e).slice(0, 300)}); staying on ${VERSION}.`)
+        return false
+    }
+}
+
+/** A runner started as an update that has kept running counts as good: a later start is not counted against it. */
+async function markRunning() {
+    const state = await readState()
+    if (state.version === VERSION) await writeState({ version: VERSION, tries: 0, ok: true, failedAt: 0 }).catch(() => {})
 }
 
 /** A path inside the working folder; anything that leaves it (also through links) is refused. */
@@ -453,15 +656,28 @@ async function main() {
         await sleep(Math.min(30_000, 1000 * 2 ** i))
     }
     if (!inDocker) console.warn('Running without Docker: the bots work directly on this machine, in the working folder. Use Docker for a sealed computer.')
+    if (handedOff) setTimeout(() => void markRunning(), UPDATE_OK_AFTER_MS).unref()
 
     let failures = 0
+    let running = 0
     for (;;) {
+        // An update takes over only between jobs and with the browser closed (it closes itself when idle):
+        // no job is cut off and no page a person is steering goes away.
+        if (update.ready && running === 0 && !browser && !starting) {
+            const next = update.ready
+            update.ready = null
+            if (await handOff(next)) return
+        }
         try {
             const res = await fetch(`${url}/runner/next`, { headers, signal: AbortSignal.timeout(40_000) })
             if (res.status === 401) await fatal()
             failures = 0
-            if (res.status === 200) void handle(await res.json())
-            else if (res.status !== 204) await sleep(2000)
+            noticeLatest(res.headers.get('x-crew-runner-latest'))
+            if (res.status === 200) {
+                const job = await res.json()
+                running++
+                void handle(job).catch(() => {}).finally(() => running--)
+            } else if (res.status !== 204) await sleep(2000)
         } catch {
             failures++
             await sleep(Math.min(30_000, 500 * 2 ** failures))
@@ -469,12 +685,12 @@ async function main() {
     }
 }
 
-process.on('SIGTERM', () => {
-    closeBrowser()
-    process.exit(0)
-})
-process.on('SIGINT', () => {
-    closeBrowser()
-    process.exit(0)
-})
-main()
+process.on('SIGTERM', onSignal)
+process.on('SIGINT', onSignal)
+
+async function start() {
+    const stored = await storedUpdate()
+    if (stored && (await handOff(stored))) return
+    await main()
+}
+start()

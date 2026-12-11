@@ -30,7 +30,7 @@ docker run -d --name crew-runner --restart unless-stopped \
   -v crew-work:/work localhost/echocall-crew-runner
 ```
 
-The image is built on your machine and never pulled. Its name starts with `localhost/`, which no registry answers for, and the label keeps Watchtower away. An auto-updater therefore cannot replace the runner, which holds the computer's key, with an image someone else published.
+The image is built on your machine and never pulled. Its name starts with `localhost/`, which no registry answers for, and the label keeps Watchtower away. An auto-updater therefore cannot replace the runner, which holds the computer's key, with an image someone else published. The runner updates only itself, and only with a file signed by EchoCall (see Updates).
 
 The bots work in `/work` as the user `crew`; the folder survives restarts in the `crew-work` volume. Node 22, Python 3, git, curl and build tools are installed. Commands cannot read the runner's token.
 
@@ -51,8 +51,24 @@ The bots then work directly on this machine, in the folder `crew-work` next to w
 | `CREW_WORKDIR` | Working folder (Docker: `/work`) |
 | `CREW_RUN_AS` | User the commands run as (Docker: `crew`) |
 | `CREW_SHELL` | Shell for commands (default bash, on Windows Git Bash or cmd) |
+| `CREW_RUNNER_AUTO_UPDATE` | `0` switches updates off (as does `--no-auto-update`) |
+| `CREW_UPDATE_DIR` | Where a checked update is kept (Docker: `/var/lib/crew-runner`, otherwise `~/.echocall-crew-runner`) |
 
 A computer that is removed in the app, or gets a new token, stops its runner with a clear message. In a container the runner then stays idle instead of exiting, so the restart policy does not start it again and again; replace or remove the container.
+
+## Updates
+
+From version 0.4.0 the runner keeps itself up to date. Crew Cloud names its newest runner in every answer. When that one is newer, the runner downloads `runner.mjs` and `runner.mjs.sig` from the same Crew Cloud and takes the file only if
+
+- the signature (minisign, Ed25519) is valid for the key in `UPDATE_KEY`, the key that also signs the updates of the EchoCall Crew app,
+- the signed comment names `runner.mjs`, and
+- the file's version is newer than its own. It never goes back to an older one.
+
+It then switches in the same process, between jobs and only while its browser is closed (the browser closes itself after 15 minutes without use), so no job is cut off and no page someone is steering goes away. The checked file is kept for the next start and checked again before every start: in Docker in `/var/lib/crew-runner`, which only root can read (commands run as `crew` can neither read nor change it), without Docker in `~/.echocall-crew-runner`. A file that no longer matches its signature is removed. If the new version stops three times before it has run for two minutes, or does not load at all, the runner stays on its own version and tries that update again after six hours at the earliest.
+
+To switch updates off, set `CREW_RUNNER_AUTO_UPDATE=0` (with `install.sh`, put it in front of `sh`; it is passed on to the container) or start the runner with `--no-auto-update`. A runner older than 0.4.0 does not update itself: set the computer up again once.
+
+`runner.mjs.sig` is made with `tauri signer sign` over the file with LF line ends, as Crew Cloud serves it.
 
 ## Vault entries
 

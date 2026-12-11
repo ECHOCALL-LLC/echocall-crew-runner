@@ -67,6 +67,8 @@ $sudo "$engine" build -t "$IMAGE" "$dir"
 
 name="crew-runner-$computer"
 printf 'CREW_RUNNER_TOKEN=%s\n' "$token" >"$dir/env"
+# The runner updates itself with files signed by EchoCall; CREW_RUNNER_AUTO_UPDATE=0 switches that off.
+[ "${CREW_RUNNER_AUTO_UPDATE:-1}" = "0" ] && printf 'CREW_RUNNER_AUTO_UPDATE=0\n' >>"$dir/env"
 $sudo "$engine" rm -f "$name" >/dev/null 2>&1 || true
 $sudo "$engine" run -d --name "$name" --restart unless-stopped \
     --label "de.echocall.crew.computer=$computer" \
