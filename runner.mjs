@@ -10,9 +10,13 @@ import { chmod, chown, mkdir, readFile, realpath, rename, rm, stat, writeFile } 
 import os from 'node:os'
 import path from 'node:path'
 
-const VERSION = '0.4.0'
+const VERSION = '0.5.0'
 const MAX_READ = 400_000
 const CHUNK = 32_000
+// Programs a command leaves in the background may keep its output open after it ended: they get this long.
+const LINGER_MS = 2_000
+// While a command runs, the runner asks this often whether Crew Cloud still waits for it.
+const OPEN_CHECK_MS = 5_000
 
 // Updates: Crew Cloud names the newest runner; a newer one is taken only with a valid signature
 // of this key (minisign, the key that also signs the EchoCall Crew app's updates).
@@ -101,6 +105,8 @@ async function post(p, body) {
 
 function fatal() {
     console.error('Crew Cloud refuses this token. The computer was removed or got a new token; start the runner with the new one.')
+    // Nobody waits for the commands or the browser of a computer that is gone.
+    stopAll()
     // In a container with a restart policy, exiting would start the runner again and again.
     // It stays idle instead and contacts nobody until the container is replaced or removed.
     if (inDocker) {
@@ -255,9 +261,112 @@ async function fetchUpdate(latest) {
     return { bytes, version }
 }
 
-function onSignal() {
+/* ---------- stopping ---------- */
+
+/** The commands running now, by job id: `{ child, since, ended, group }`. */
+const running = new Map()
+
+/** Ends a process with everything it started: its process group, on Windows its process tree. */
+function stopTree(child) {
+    if (!child?.pid) return
+    try {
+        if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true })
+        else process.kill(-child.pid, 'SIGKILL')
+    } catch {}
+}
+
+/*
+ * Git Bash on Windows: a program started behind its fork has a Windows parent that is already gone, so the
+ * process tree of the shell does not reach it. Git Bash keeps it in the shell's own process group, though.
+ * The group is looked up while the shell runs; every member is then ended with its Windows tree.
+ */
+const gitBash = process.platform === 'win32' && /bash\.exe$/i.test(sh)
+const GROUP_LOOKUP_MS = 1_000
+const MSYS_TABLE = "ps | awk 'NR > 1 { o = ($1 ~ /^[0-9]+$/) ? 0 : 1; print $(3+o), $(4+o) }'"
+
+/** Runs a program and gives its output, at most after 15 s; never throws. */
+function output(file, args) {
+    return new Promise((resolve) => {
+        let out = ''
+        let child
+        try {
+            child = spawn(file, args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+        } catch {
+            return resolve('')
+        }
+        const timer = setTimeout(() => child.kill(), 15_000)
+        child.stdout.setEncoding('utf8')
+        child.stdout.on('data', (d) => (out += d))
+        child.on('error', () => resolve(''))
+        child.on('close', () => {
+            clearTimeout(timer)
+            resolve(out)
+        })
+    })
+}
+const outputSync = (file, args) => spawnSync(file, args, { encoding: 'utf8', windowsHide: true, timeout: 15_000 }).stdout ?? ''
+const numbers = (text) => text.split(/\s+/).filter((s) => /^\d+$/.test(s))
+const childrenScript = (pid) => ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${Number(pid)}').ProcessId`]
+/** Pairs of Git Bash process group and Windows process number. */
+const msysTable = (text) => text.split('\n').map((l) => l.trim().split(' ')).filter((p) => p.length === 2 && /^\d+$/.test(p[0]) && /^\d+$/.test(p[1])).map(([group, winpid]) => ({ group, winpid }))
+/** Git's bash.exe starts the real shell as its child: the group of whichever of the two Git Bash knows. */
+const groupIn = (table, pid, children) => {
+    const own = new Set([String(pid), ...children])
+    return table.find((p) => own.has(p.winpid))?.group ?? null
+}
+
+async function gitBashGroup(pid) {
+    const [children, table] = await Promise.all([output('powershell.exe', childrenScript(pid)), output(sh, ['-c', MSYS_TABLE])])
+    return groupIn(msysTable(table), pid, numbers(children))
+}
+
+function stopGitBashGroup(group) {
+    const members = msysTable(outputSync(sh, ['-c', MSYS_TABLE])).filter((p) => p.group === group).map((p) => p.winpid)
+    if (members.length) spawnSync('taskkill', ['/f', '/t', ...members.flatMap((w) => ['/pid', w])], { windowsHide: true, timeout: 15_000 })
+}
+
+/** Ends a command with everything it started, also once its shell has ended and only programs it left are running. */
+function stopCommand(cmd) {
+    if (process.platform !== 'win32') return stopTree(cmd.child)
+    if (gitBash) {
+        if (!cmd.group && !cmd.ended) cmd.group = groupIn(msysTable(outputSync(sh, ['-c', MSYS_TABLE])), cmd.child.pid, numbers(outputSync('powershell.exe', childrenScript(cmd.child.pid))))
+        if (cmd.group) stopGitBashGroup(cmd.group)
+    }
+    if (cmd.ended) stopLeftoversWindows(cmd.child.pid, cmd.since)
+    else stopTree(cmd.child)
+}
+
+/**
+ * On Windows a tree cannot be walked from a shell that has ended: what it left running is found by its parent,
+ * and only if it started after the command did (a process number may be in use again).
+ */
+function stopLeftoversWindows(pid, since) {
+    const seconds = Math.ceil((Date.now() - since) / 1000) + 2
+    const script = `Get-CimInstance Win32_Process -Filter 'ParentProcessId=${Number(pid)}' | Where-Object { $_.CreationDate -ge (Get-Date).AddSeconds(-${seconds}) } | ForEach-Object { taskkill /pid $_.ProcessId /t /f | Out-Null }`
+    try {
+        spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout: 20_000 })
+    } catch {}
+}
+
+/** Stops every running command and the browser: nothing the bots started outlives the runner. */
+function stopAll() {
+    for (const cmd of running.values()) stopCommand(cmd)
+    running.clear()
     closeBrowser()
+}
+
+// SIGHUP: the terminal of a runner without Docker was closed (on Windows the console window).
+const SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP', ...(process.platform === 'win32' ? ['SIGBREAK'] : [])]
+
+function onSignal() {
+    stopAll()
     process.exit(0)
+}
+
+function listen(on) {
+    for (const s of SIGNALS) process[on ? 'on' : 'off'](s, onSignal)
+    // Also when the runner ends some other way (an error, a version that exits).
+    process[on ? 'on' : 'off']('exit', stopAll)
 }
 
 /**
@@ -275,8 +384,7 @@ async function handOff(next) {
         return false
     }
     console.log(`Switching from runner ${VERSION} to ${next.version}.`)
-    process.off('SIGTERM', onSignal)
-    process.off('SIGINT', onSignal)
+    listen(false)
     process.env.CREW_RUNNER_TOKEN = token
     globalThis.__crewRunner = { handedTo: next.version }
     try {
@@ -285,8 +393,7 @@ async function handOff(next) {
     } catch (e) {
         delete process.env.CREW_RUNNER_TOKEN
         globalThis.__crewRunner = undefined
-        process.on('SIGTERM', onSignal)
-        process.on('SIGINT', onSignal)
+        listen(true)
         await writeState({ version: next.version, tries: 0, ok: false, failedAt: Date.now() }).catch(() => {})
         console.error(`Runner ${next.version} did not start (${String(e?.message ?? e).slice(0, 300)}); staying on ${VERSION}.`)
         return false
@@ -350,7 +457,12 @@ function exec(job) {
             }
             env[name] = value
         }
-        const child = spawn(sh, [...shArgs, job.command], { cwd, env, ...user, detached: process.platform !== 'win32', windowsHide: true })
+        // No input: a command that asks something gets an end of input at once instead of waiting until its time is up.
+        const child = spawn(sh, [...shArgs, job.command], { cwd, env, ...user, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: true })
+        const cmd = { child, since: Date.now(), ended: false, group: null }
+        running.set(job.id, cmd)
+        // A command still running after a second may be one that is stopped later: its group is known by then.
+        const lookup = gitBash ? setTimeout(() => void gitBashGroup(child.pid).then((g) => (cmd.group ??= cmd.ended ? null : g)), GROUP_LOOKUP_MS) : null
         let buffer = { out: '', err: '' }
         let sending = Promise.resolve()
         const flush = () => {
@@ -370,33 +482,62 @@ function exec(job) {
         child.stderr.setEncoding('utf8')
         child.stdout.on('data', (d) => (buffer.out += d))
         child.stderr.on('data', (d) => (buffer.err += d))
-        let timedOut = false
-        const timer = setTimeout(() => {
-            timedOut = true
+        let why = ''
+        let exitCode = null
+        let linger = null
+        const stop = (reason) => {
+            why ||= reason
+            stopCommand(cmd)
+        }
+        const timer = setTimeout(() => stop('timeout'), job.timeoutSec * 1000)
+        // Crew Cloud stops waiting when the job ran out of time there, the computer was removed or Crew Cloud restarted:
+        // then the command ends here too instead of running on for nobody.
+        let checking = false
+        const watch = setInterval(async () => {
+            if (checking) return
+            checking = true
             try {
-                if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'])
-                else process.kill(-child.pid, 'SIGKILL')
-            } catch {}
-        }, job.timeoutSec * 1000)
-        child.on('error', (e) => {
+                const res = await fetch(`${url}/runner/jobs/${encodeURIComponent(job.id)}`, { headers, signal: AbortSignal.timeout(10_000) })
+                const state = res.ok ? await res.json().catch(() => null) : null
+                if (state?.open === false) stop('gone')
+            } catch {
+            } finally {
+                checking = false
+            }
+        }, OPEN_CHECK_MS)
+        const finish = (result) => {
             clearTimeout(timer)
+            clearTimeout(lookup)
+            clearTimeout(linger)
             clearInterval(tick)
-            resolve({ error: e.message })
+            clearInterval(watch)
+            running.delete(job.id)
+            resolve(result)
+        }
+        child.on('error', (e) => finish({ error: e.message }))
+        child.on('exit', (code, signal) => {
+            exitCode = code ?? (signal ? 128 : 1)
+            cmd.ended = true
+            // Programs left in the background that still hold the output open would keep the job open until its time is up.
+            linger = setTimeout(() => stop('leftovers'), LINGER_MS)
         })
-        child.on('close', async (code) => {
-            clearTimeout(timer)
-            clearInterval(tick)
+        child.on('close', async () => {
+            if (why === 'leftovers') buffer.err += '\n[Programs this command left running in the background kept its output open and were stopped. Start a program that should keep running like this: nohup <command> > <file>.log 2>&1 &]\n'
             flush()
             await sending
-            resolve(timedOut ? { exitCode: code ?? 124, error: `stopped after ${job.timeoutSec} s` } : { exitCode: code ?? 1 })
+            const code = exitCode ?? 1
+            if (why === 'timeout') finish({ exitCode: 124, error: `stopped after ${job.timeoutSec} s` })
+            else if (why === 'gone') finish({ exitCode: code, error: 'Crew Cloud no longer waits for this command, so it was stopped.' })
+            else finish({ exitCode: code })
         })
     })
 }
 
 /* ---------- the bots' browser ---------- */
 
-// A Chromium without a window, driven over the DevTools protocol on 127.0.0.1 only. It keeps its
-// profile in the working folder, so a login a person does for the bot stays for the bot.
+// A Chromium without a window, driven over the DevTools protocol through a pipe: no port is opened that
+// another program on this machine could use, and the browser ends by itself when the runner ends, however
+// it ends. It keeps its profile in the working folder, so a login a person does for the bot stays for the bot.
 const VIEW = { width: 1280, height: 800 }
 const BROWSER_IDLE_MS = 15 * 60_000
 const KEYS = {
@@ -430,79 +571,91 @@ function closeBrowser() {
     browser = null
     if (!b) return
     clearTimeout(b.idle)
-    try { b.ws.close() } catch {}
-    try {
-        if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(b.child.pid), '/t', '/f'], { windowsHide: true })
-        else process.kill(-b.child.pid, 'SIGKILL')
-    } catch {}
+    try { b.pipe.end() } catch {}
+    stopTree(b.child)
 }
 
 async function startBrowser() {
     const exe = findBrowser()
     if (!exe) throw new Error(inDocker ? 'This computer has no browser yet. Set it up again in the app (Rechner) to get one.' : 'No Chrome, Edge or Chromium found on this computer. Install one, or point CREW_BROWSER at it.')
-    if (typeof WebSocket === 'undefined') throw new Error('The browser needs Node.js 22 or newer for the runner.')
     const profile = path.join(workdir, '.crew-browser')
     await mkdirs(profile)
-    const portFile = path.join(profile, 'DevToolsActivePort')
-    await rm(portFile, { force: true })
-    const args = ['--headless=new', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', `--user-data-dir=${profile}`,
+    // Left by runners before 0.5.0, which opened a port.
+    await rm(path.join(profile, 'DevToolsActivePort'), { force: true })
+    const args = ['--headless=new', '--remote-debugging-pipe', `--user-data-dir=${profile}`,
         '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-dev-shm-usage', '--hide-scrollbars', '--mute-audio',
         `--window-size=${VIEW.width},${VIEW.height}`, 'about:blank']
     // In Docker the container is the sandbox; Chromium's own needs rights a container does not give.
     if (inDocker) args.unshift('--no-sandbox')
     const env = { ...process.env, HOME: inDocker ? workdir : process.env.HOME }
-    const child = spawn(exe, args, { ...user, env, stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' })
-    let exited = false
-    child.on('exit', () => {
-        exited = true
-        if (browser?.child === child) browser = null
-    })
-    let port
-    for (let i = 0; i < 150 && !port; i++) {
-        if (exited) throw new Error('The browser stopped right after it started.')
-        await sleep(100)
-        port = existsSync(portFile) ? (await readFile(portFile, 'utf8').catch(() => '')).split('\n')[0]?.trim() : undefined
-    }
-    if (!port) {
-        try { child.kill() } catch {}
-        throw new Error('The browser did not start in time.')
-    }
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
-    const page = targets.find((t) => t.type === 'page') ?? (await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' })).json())
-    const ws = new WebSocket(page.webSocketDebuggerUrl)
-    await new Promise((resolve, reject) => {
-        ws.onopen = resolve
-        ws.onerror = () => reject(new Error('Could not reach the browser.'))
-    })
+    // The browser reads the protocol on its file 3 and answers on file 4.
+    const child = spawn(exe, args, { ...user, env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' })
+    const pipe = child.stdio[3]
+    const answers = child.stdio[4]
     let seq = 0
+    let session = null
+    let closed = false
     const pending = new Map()
     const listeners = new Map()
-    ws.onmessage = (e) => {
-        const msg = JSON.parse(String(e.data))
-        if (msg.id && pending.has(msg.id)) {
-            const { resolve, reject } = pending.get(msg.id)
-            pending.delete(msg.id)
-            if (msg.error) reject(new Error(msg.error.message))
-            else resolve(msg.result ?? {})
-        } else if (msg.method) {
-            for (const fn of listeners.get(msg.method) ?? []) fn(msg.params ?? {})
-        }
-    }
-    ws.onclose = () => {
-        for (const { reject } of pending.values()) reject(new Error('The browser closed.'))
+    const gone = (why) => {
+        if (closed) return
+        closed = true
+        for (const { reject } of pending.values()) reject(new Error(why))
         pending.clear()
-        if (browser?.ws === ws) closeBrowser()
+        if (browser?.child === child) closeBrowser()
     }
-    const send = (method, params = {}) => new Promise((resolve, reject) => {
+    child.on('error', () => gone('The browser could not be started.'))
+    child.on('exit', () => gone('The browser closed.'))
+    pipe.on('error', () => {})
+    answers.on('error', () => {})
+    answers.on('close', () => gone('The browser closed.'))
+    let rest = ''
+    answers.setEncoding('utf8')
+    answers.on('data', (d) => {
+        rest += d
+        for (let i = rest.indexOf('\0'); i >= 0; i = rest.indexOf('\0')) {
+            const line = rest.slice(0, i)
+            rest = rest.slice(i + 1)
+            let msg
+            try {
+                msg = JSON.parse(line)
+            } catch {
+                continue
+            }
+            if (msg.id && pending.has(msg.id)) {
+                const { resolve, reject } = pending.get(msg.id)
+                pending.delete(msg.id)
+                if (msg.error) reject(new Error(msg.error.message))
+                else resolve(msg.result ?? {})
+            } else if (msg.method === 'Target.detachedFromTarget' && session && msg.params?.sessionId === session) {
+                // The page itself went away (it crashed or was closed): the next step starts a new browser.
+                gone('The page in the browser closed.')
+            } else if (msg.method && session && msg.sessionId === session) {
+                for (const fn of listeners.get(msg.method) ?? []) fn(msg.params ?? {})
+            }
+        }
+    })
+    /** A step for the browser itself, or with `to` for the page. */
+    const call = (method, params = {}, to = null) => new Promise((resolve, reject) => {
+        if (closed) return reject(new Error('The browser closed.'))
         const id = ++seq
         pending.set(id, { resolve, reject })
-        ws.send(JSON.stringify({ id, method, params }))
+        pipe.write(`${JSON.stringify({ id, method, params, ...(to ? { sessionId: to } : {}) })}\0`)
         setTimeout(() => {
             if (pending.delete(id)) reject(new Error(`${method} took too long`))
         }, 30_000)
     })
+    try {
+        const { targetInfos = [] } = await call('Target.getTargets')
+        const targetId = targetInfos.find((t) => t.type === 'page')?.targetId ?? (await call('Target.createTarget', { url: 'about:blank' })).targetId
+        session = (await call('Target.attachToTarget', { targetId, flatten: true })).sessionId
+    } catch (e) {
+        stopTree(child)
+        throw new Error(closed ? 'The browser stopped right after it started.' : `The browser did not start: ${e.message}`)
+    }
+    const send = (method, params = {}) => call(method, params, session)
     const on = (method, fn) => listeners.set(method, [...(listeners.get(method) ?? []), fn])
-    const b = { child, ws, send, on, loading: false, loaded: [], idle: null, main: null }
+    const b = { child, pipe, call, send, on, loading: false, loaded: [], idle: null, main: null }
     // Only the page itself loads, not its iframes. A page that changes its address by script
     // (history.pushState, as most web apps do) starts and stops loading without a load event, so
     // the stop ends the wait as well; otherwise every later step would wait the full ten seconds.
@@ -541,7 +694,7 @@ const LANGS = { de: 'de-DE,de;q=0.9,en;q=0.8', en: 'en-US,en;q=0.9' }
 /** Pages answer in the bot's language: a container's Chromium would otherwise always say en-US. */
 async function language(b, lang) {
     if (!Object.hasOwn(LANGS, lang) || b.lang === lang) return
-    b.userAgent ??= (await b.send('Browser.getVersion')).userAgent
+    b.userAgent ??= (await b.call('Browser.getVersion')).userAgent
     await b.send('Emulation.setUserAgentOverride', { userAgent: b.userAgent, acceptLanguage: LANGS[lang] })
     b.lang = lang
 }
@@ -685,8 +838,7 @@ async function main() {
     }
 }
 
-process.on('SIGTERM', onSignal)
-process.on('SIGINT', onSignal)
+listen(true)
 
 async function start() {
     const stored = await storedUpdate()

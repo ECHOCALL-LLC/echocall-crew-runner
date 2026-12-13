@@ -5,7 +5,7 @@ FROM node:22-bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       git curl ca-certificates python3 python3-pip python3-venv build-essential \
-      jq zip unzip less procps openssh-client \
+      jq zip unzip less procps openssh-client tini \
       chromium fonts-liberation fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --home-dir /work --shell /bin/bash crew \
@@ -24,4 +24,7 @@ ENV CREW_WORKDIR=/work \
     PATH=/work/.npm-global/bin:/work/.local/bin:$PATH
 
 VOLUME /work
+# tini as the first process collects the programs commands leave behind when they end, so they do not
+# pile up against the container's process limit; it passes a stop on to the runner.
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "/opt/crew/runner.mjs"]

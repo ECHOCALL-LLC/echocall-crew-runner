@@ -25,6 +25,7 @@ In the app, open **Rechner**, add a computer and copy its token. Then:
 ```sh
 docker build -t localhost/echocall-crew-runner runner
 docker run -d --name crew-runner --restart unless-stopped \
+  --pids-limit 2048 --security-opt no-new-privileges \
   --label com.centurylinklabs.watchtower.enable=false \
   -e CREW_URL=<Crew Cloud URL> -e CREW_RUNNER_TOKEN=<token> \
   -v crew-work:/work localhost/echocall-crew-runner
@@ -33,6 +34,8 @@ docker run -d --name crew-runner --restart unless-stopped \
 The image is built on your machine and never pulled. Its name starts with `localhost/`, which no registry answers for, and the label keeps Watchtower away. An auto-updater therefore cannot replace the runner, which holds the computer's key, with an image someone else published. The runner updates only itself, and only with a file signed by EchoCall (see Updates).
 
 The bots work in `/work` as the user `crew`; the folder survives restarts in the `crew-work` volume. Node 22, Python 3, git, curl and build tools are installed. Commands cannot read the runner's token.
+
+In the container `tini` runs first and starts the runner: it collects the programs commands leave behind when they end, so they do not pile up. `--pids-limit 2048` stops a command that starts processes without end at the limit instead of taking the machine down (the browser with a page open uses about a tenth of it), and `no-new-privileges` keeps any command from gaining rights. The app and `install.sh` start the container this way; a container set up before runner 0.5.0 gets the newer runner by itself, the limit and `tini` only when it is set up again.
 
 ## Start without Docker (testing only)
 
@@ -55,6 +58,17 @@ The bots then work directly on this machine, in the folder `crew-work` next to w
 | `CREW_UPDATE_DIR` | Where a checked update is kept (Docker: `/var/lib/crew-runner`, otherwise `~/.echocall-crew-runner`) |
 
 A computer that is removed in the app, or gets a new token, stops its runner with a clear message. In a container the runner then stays idle instead of exiting, so the restart policy does not start it again and again; replace or remove the container.
+
+## What a command leaves behind
+
+From version 0.5.0 nothing a command or the browser started outlives its job or the runner:
+
+- Commands get no input. One that asks something gets an end of input at once instead of waiting until its time is up.
+- A command that runs out of time ends with everything it started: its process group, on Windows its process tree. With Git Bash on Windows the runner also ends what Git Bash keeps in the command's group, because a program started behind Git Bash's fork is out of reach of the Windows process tree.
+- Programs a command leaves running in the background that still hold its output open are stopped two seconds after the command ended, with a note in the output. To keep a program running, start it with its own log: `nohup <command> > <file>.log 2>&1 &`.
+- While a command runs, the runner asks Crew Cloud every five seconds whether anyone still waits for it. When the job ran out of time there, the computer was removed or Crew Cloud restarted, the command is stopped.
+- The browser is driven through a pipe, not a port: no other program on the machine can reach it, and it ends by itself when the runner ends, however the runner ends.
+- When the runner stops (Ctrl+C, a closed terminal, `docker stop`, a removed computer), it stops every running command and the browser first.
 
 ## Updates
 
