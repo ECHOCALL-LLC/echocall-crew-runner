@@ -15,7 +15,7 @@ import path from 'node:path'
 import { TLSSocket, createSecureContext } from 'node:tls'
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 
-const VERSION = '0.6.0'
+const VERSION = '0.6.1'
 const MAX_READ = 400_000
 const CHUNK = 32_000
 // Programs a command leaves in the background may keep its output open after it ended: they get this long.
@@ -908,7 +908,7 @@ const opensslIn = (dir) => (args) =>
  */
 async function vaultKeyPem() {
     const file = path.join(VAULT_DIR, 'key.pem')
-    const fresh = async () => {
+    const fresh = async (replaced) => {
         await mkdir(VAULT_DIR, { mode: 0o700 })
         await chmod(VAULT_DIR, 0o700)
         const pem = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey.export({ type: 'pkcs8', format: 'pem' })
@@ -919,14 +919,16 @@ async function vaultKeyPem() {
         } finally {
             await fh.close()
         }
-        console.log('Made a new vault key for this computer. Entries are sealed to it once they are entered again in the app.')
+        console.log(replaced
+            ? 'Made a new vault key for this computer. Entries are sealed to it once they are entered again in the app.'
+            : 'Made the vault key of this computer.')
         return pem
     }
     let dir
     try {
         dir = await lstat(VAULT_DIR)
     } catch (e) {
-        if (e.code === 'ENOENT') return fresh()
+        if (e.code === 'ENOENT') return fresh(false)
         throw e
     }
     try {
@@ -945,7 +947,7 @@ async function vaultKeyPem() {
         const aside = `${VAULT_DIR}.refused-${Date.now()}`
         await rename(VAULT_DIR, aside)
         console.warn(`${VAULT_DIR} was not the runner's own; it is kept as ${aside} and not used.`)
-        return fresh()
+        return fresh(true)
     }
 }
 
