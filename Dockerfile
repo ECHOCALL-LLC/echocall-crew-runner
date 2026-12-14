@@ -4,11 +4,12 @@ FROM node:22-bookworm-slim
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      git curl ca-certificates python3 python3-pip python3-venv build-essential \
+      git curl ca-certificates openssl python3 python3-pip python3-venv build-essential \
       jq zip unzip less procps openssh-client tini \
       chromium fonts-liberation fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --home-dir /work --shell /bin/bash crew \
+ && useradd --system --uid 61000 --gid crew --home-dir /work/.crew-browser --no-create-home --shell /usr/sbin/nologin crew-browser \
  && echo 'export PATH="/work/.npm-global/bin:/work/.local/bin:$PATH"' > /etc/profile.d/crew-path.sh
 
 COPY runner.mjs /opt/crew/runner.mjs

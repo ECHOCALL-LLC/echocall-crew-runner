@@ -84,6 +84,16 @@ To switch updates off, set `CREW_RUNNER_AUTO_UPDATE=0` (with `install.sh`, put i
 
 `runner.mjs.sig` is made with `tauri signer sign` over the file with LF line ends, as Crew Cloud serves it.
 
-## Vault entries
+## The vault ("Tresor")
 
-From version 0.2.0 the runner takes entries of the team's vault ("Tresor") for a single command: Crew Cloud sends the values a bot named, the runner sets them as environment variables of that one command and nowhere else. It refuses names the shell or the runner need (`PATH`, `HOME`, anything starting with `CREW_` and a few more), and its own token never reaches a command. Crew Cloud blacks out every vault value in what comes back, as `[TRESOR:NAME]`. An older runner gets no values; set the computer up again to update it.
+From version 0.6.0 the vault opens only on the computer of the bots that use it, and only in Docker with the runner as root and commands as `crew` (the image's set-up). Elsewhere the runner offers no vault, and the app says so.
+
+- **The key**: at its first start the runner makes a key pair. The private key stays in `/work/.crew-vault/key.pem` (root's, 0600, in a folder of root's, 0700), so it survives restarts and updates; only the public key goes to Crew Cloud with the hello. The app seals each entry to that key in the browser; Crew Cloud stores only sealed copies and can open none. A folder in its place that the runner did not make is moved aside, unused, and a new key is made (the app then asks for the entries once more).
+- **/work belongs to root and the group `crew`** (1770, sticky bit): commands create, change and remove their own files as before, but cannot move, remove or replace the key folder, the browser's profile or its downloads folder. Git gets `safe.directory=/work` in each command's environment.
+- **Reads and writes of bots have the commands' rights**: the runner carries them out as a small program of `crew`, so a bot reaches exactly what its commands reach.
+- **Logins, bank accounts, cards and other entries** go into the browser with `fill`: the entry opens on the computer, only on https pages of its websites (or the one website its owner allowed), only into a field that fits (a password only into a password field). The value is set in a world the page cannot see, the field is masked before every picture, and the address, title and text that go back are cleaned of every value used, as `[TRESOR:<name>]`.
+- **API keys** reach commands as stand-ins (`crew-vault-` and 12 characters, the same in every command). The runner's proxy (`HTTP(S)_PROXY`, with its own certificate authority in the variables tools read) puts the key into the address and credential headers of requests to the key's websites only, never into a body, and turns it back into the stand-in in every answer. Other websites are tunnelled untouched. Tools that ignore `HTTPS_PROXY` do not get the key.
+- **The browser runs as a user of its own** (uid 61000): commands can read neither its profile (logins, cookies) nor what is filled in. An older profile is handed over when the runner starts and keeps only its logins (cookies and site storage). Downloads reach `~/Downloads` as `crew`'s files.
+- Every output, result and error that goes back to Crew Cloud is cleaned of every value the runner opened.
+
+Runners before 0.6.0 took the old vault's values as environment variables; Crew Cloud sends them no entries of the new vault.
