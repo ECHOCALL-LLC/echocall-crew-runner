@@ -15,7 +15,7 @@ import path from 'node:path'
 import { TLSSocket, createSecureContext } from 'node:tls'
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 
-const VERSION = '0.6.1'
+const VERSION = '0.6.2'
 const MAX_READ = 400_000
 const CHUNK = 32_000
 // Programs a command leaves in the background may keep its output open after it ended: they get this long.

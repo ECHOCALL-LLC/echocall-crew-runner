@@ -6,7 +6,12 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       git curl ca-certificates openssl python3 python3-pip python3-venv build-essential \
       jq zip unzip less procps openssh-client tini \
-      chromium fonts-liberation fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji \
+      chromium fonts-liberation fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji fonts-crosextra-carlito fonts-crosextra-caladea \
+      ffmpeg sox imagemagick ghostscript poppler-utils pandoc file xlsx2csv \
+      tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng \
+      libreoffice-calc-nogui libreoffice-writer-nogui libreoffice-impress-nogui \
+      python3-openpyxl python3-pandas python3-docx python3-pil python3-matplotlib python3-reportlab python3-pypdf \
+ && pip install --no-cache-dir --break-system-packages --root-user-action=ignore python-pptx==1.0.2 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --home-dir /work --shell /bin/bash crew \
  && useradd --system --uid 61000 --gid crew --home-dir /work/.crew-browser --no-create-home --shell /usr/sbin/nologin crew-browser \
