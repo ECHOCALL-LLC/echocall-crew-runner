@@ -15,7 +15,7 @@ import path from 'node:path'
 import { TLSSocket, createSecureContext } from 'node:tls'
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 
-const VERSION = '0.6.2'
+const VERSION = '0.7.0'
 const MAX_READ = 400_000
 const CHUNK = 32_000
 // Programs a command leaves in the background may keep its output open after it ended: they get this long.
@@ -750,6 +750,7 @@ function stopAll() {
     for (const cmd of running.values()) stopCommand(cmd)
     running.clear()
     closeBrowser()
+    stopDesk()
 }
 
 // SIGHUP: the terminal of a runner without Docker was closed (on Windows the console window).
@@ -783,6 +784,7 @@ async function handOff(next) {
     console.log(`Switching from runner ${VERSION} to ${next.version}.`)
     listen(false)
     stopVaultProxy()
+    stopDesk()
     process.env.CREW_RUNNER_TOKEN = token
     globalThis.__crewRunner = { handedTo: next.version }
     try {
@@ -865,7 +867,7 @@ async function readForBot(p) {
 async function writeForBot(p, content) {
     const file = await inside(p)
     if (switchesUser) {
-        const r = await asCommands(['sh', '-c', 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"', 'sh', file], String(content ?? ''))
+        const r = await asCommands(['sh', '-c', 'umask 002; mkdir -p -- "$(dirname -- "$1")" && cat > "$1"', 'sh', file], String(content ?? ''))
         if (r.code !== 0) throw new Error(`${p} could not be written: ${reason(r)}`)
         return
     }
@@ -1301,7 +1303,7 @@ async function deliverDownload(guid, suggested) {
         for (let i = 0; i < 100; i++) {
             const file = path.join(dir, i ? name.replace(/(\.[^.]*)?$/, ` (${i})$1`) : name)
             if (await lstat(file).then(() => true, () => false)) continue
-            const r = await asCommands(['sh', '-c', 'mkdir -p -- "$(dirname -- "$1")" && set -C && cat > "$1"', 'sh', file], fh.fd)
+            const r = await asCommands(['sh', '-c', 'umask 002; mkdir -p -- "$(dirname -- "$1")" && set -C && cat > "$1"', 'sh', file], fh.fd)
             if (r.code === 0) return void console.log(`Download saved: ${file}`)
             if (!/exists/i.test(r.err)) return void console.warn(`A download could not be saved: ${reason(r)}`)
         }
@@ -1503,7 +1505,8 @@ function closeBrowser() {
     stopTree(b.child)
 }
 
-async function startBrowser() {
+/** `desk`: visible on the desktop. Without one it stays without a window, as on an older image. */
+async function startBrowser(desk) {
     const exe = findBrowser()
     if (!exe) throw new Error(inDocker ? 'This computer has no browser yet. Set it up again in the app (Rechner) to get one.' : 'No Chrome, Edge or Chromium found on this computer. Install one, or point CREW_BROWSER at it.')
     const profile = path.join(workdir, '.crew-browser')
@@ -1522,23 +1525,29 @@ async function startBrowser() {
     // Certificates trusted by the profile alone have no place in it: only the system's count.
     if (vaultIsolated) await rm(path.join(profile, '.pki'), { recursive: true, force: true })
     await browserPreferences(profile, who)
-    const args = ['--headless=new', '--remote-debugging-pipe', `--user-data-dir=${profile}`,
-        '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-dev-shm-usage', '--hide-scrollbars', '--mute-audio', '--disable-extensions',
+    const args = [...(desk ? ['--start-maximized', '--window-position=0,0', '--disable-session-crashed-bubble', '--password-store=basic', `--lang=${desk.lang}`] : ['--headless=new', '--hide-scrollbars']), '--remote-debugging-pipe', `--user-data-dir=${profile}`,
+        '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-dev-shm-usage', '--mute-audio', '--disable-extensions',
         `--window-size=${VIEW.width},${VIEW.height}`, 'about:blank']
     // In Docker the container is the sandbox; Chromium's own needs rights a container does not give.
     if (inDocker) args.unshift('--no-sandbox')
-    const env = { ...process.env, HOME: vaultIsolated ? profile : inDocker ? workdir : process.env.HOME }
+    const env = { ...process.env, HOME: vaultIsolated ? profile : inDocker ? workdir : process.env.HOME, ...(desk ? screenEnv(desk, 'browser') : {}) }
     // The browser reads the protocol on its file 3 and answers on file 4.
     const child = spawn(exe, args, { ...who, env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' })
     const pipe = child.stdio[3]
     const answers = child.stdio[4]
     let seq = 0
-    let session = null
     let closed = false
     const pending = new Map()
-    const listeners = new Map()
-    // Sessions of frames in other processes (sites of their own, such as a payment form), for fill and masking.
-    const subs = new Set()
+    // Every tab and window with what is known of it. Without a desktop there is one; on it people and pages open more.
+    const pages = new Map()
+    const b = {
+        child, pipe, desk, page: null, idle: null, filled: [], filledHosts: new Set(),
+        get session() { return b.page?.session ?? null },
+        get subs() { return b.page?.subs ?? new Set() },
+        get loading() { return b.page?.loading ?? false },
+        set loading(v) { if (b.page) b.page.loading = v },
+        get loaded() { return b.page?.loaded ?? [] },
+    }
     // Downloads under way when sealed off: their names, until they are done.
     const downloadNames = new Map()
     const gone = (why) => {
@@ -1553,6 +1562,72 @@ async function startBrowser() {
     pipe.on('error', () => {})
     answers.on('error', () => {})
     answers.on('close', () => gone('The browser closed.'))
+    /** A step for the browser itself, or with `to` for a page. */
+    const call = (method, params = {}, to = null) => new Promise((resolve, reject) => {
+        if (closed) return reject(new Error('The browser closed.'))
+        const id = ++seq
+        pending.set(id, { resolve, reject })
+        pipe.write(`${JSON.stringify({ id, method, params, ...(to ? { sessionId: to } : {}) })}\0`)
+        setTimeout(() => {
+            if (pending.delete(id)) reject(new Error(`${method} took too long`))
+        }, 30_000)
+    })
+    const pageOf = (sid) => [...pages.values()].find((p) => p.session === sid)
+    /** What a page reports about itself. */
+    const heard = (page, method, p) => {
+        // Only the page itself loads, not its iframes. A page that changes its address by script
+        // (history.pushState, as most web apps do) starts and stops loading without a load event, so
+        // the stop ends the wait as well; otherwise every later step would wait the full ten seconds.
+        const done = () => {
+            page.loading = false
+            for (const fn of page.loaded.splice(0)) fn()
+        }
+        if (method === 'Page.frameStartedLoading') {
+            if (!page.main || p.frameId === page.main) page.loading = true
+        } else if (method === 'Page.frameStoppedLoading') {
+            if (p.frameId === page.main) done()
+        } else if (method === 'Page.loadEventFired') done()
+        else if (method === 'Page.javascriptDialogOpening') {
+            // Without a window a dialog would freeze the page: notices are closed, questions answered with no.
+            // On the desktop it stands there for whoever steers; only leaving a page needs no question.
+            if (!desk || p.type === 'beforeunload') void call('Page.handleJavaScriptDialog', { accept: p.type === 'alert' || p.type === 'beforeunload' }, page.session).catch(() => {})
+            else {
+                page.dialog = true
+                done()
+            }
+        } else if (method === 'Page.javascriptDialogClosed') page.dialog = false
+    }
+    const arrived = (msg) => {
+        const p = msg.params ?? {}
+        if (msg.method === 'Target.detachedFromTarget') {
+            const page = pageOf(p.sessionId)
+            if (page) {
+                pages.delete(page.target)
+                for (const fn of page.loaded.splice(0)) fn()
+                if (b.page === page) b.page = [...pages.values()].at(-1) ?? null
+                // The last page went away (it crashed or was closed): the next step starts a new browser.
+                if (!b.page) gone('The page in the browser closed.')
+            } else for (const one of pages.values()) one.subs.delete(p.sessionId)
+        } else if (msg.method === 'Target.attachedToTarget') {
+            const page = [...pages.values()].find((one) => one.session === msg.sessionId || one.subs.has(msg.sessionId))
+            if (page && p.sessionId && p.targetInfo?.type === 'iframe') {
+                page.subs.add(p.sessionId)
+                void call('Target.setAutoAttach', AUTO_ATTACH, p.sessionId).catch(() => {})
+            }
+        } else if (msg.method === 'Target.targetCreated') {
+            if (desk && p.targetInfo?.type === 'page') void attach(p.targetInfo.targetId).catch(() => {})
+        } else if (!msg.sessionId && msg.method === 'Browser.downloadWillBegin') {
+            if (downloadNames.size < 1000) downloadNames.set(p.guid, p.suggestedFilename)
+        } else if (!msg.sessionId && msg.method === 'Browser.downloadProgress' && ['completed', 'canceled'].includes(p.state)) {
+            const name = downloadNames.get(p.guid)
+            downloadNames.delete(p.guid)
+            if (p.state === 'completed') void deliverDownload(p.guid, name)
+            else if (/^[A-Za-z0-9-]{8,64}$/.test(String(p.guid))) void rm(path.join(browserDownloads(), p.guid), { force: true }).catch(() => {})
+        } else if (msg.sessionId) {
+            const page = pageOf(msg.sessionId)
+            if (page) heard(page, msg.method, p)
+        }
+    }
     let rest = ''
     answers.setEncoding('utf8')
     answers.on('data', (d) => {
@@ -1571,85 +1646,64 @@ async function startBrowser() {
                 pending.delete(msg.id)
                 if (msg.error) reject(new Error(msg.error.message))
                 else resolve(msg.result ?? {})
-            } else if (msg.method === 'Target.detachedFromTarget' && session && msg.params?.sessionId === session) {
-                // The page itself went away (it crashed or was closed): the next step starts a new browser.
-                gone('The page in the browser closed.')
-            } else if (msg.method === 'Target.attachedToTarget' && session && (msg.sessionId === session || subs.has(msg.sessionId))) {
-                const sid = msg.params?.sessionId
-                if (sid && msg.params?.targetInfo?.type === 'iframe') {
-                    subs.add(sid)
-                    void call('Target.setAutoAttach', AUTO_ATTACH, sid).catch(() => {})
-                }
-            } else if (msg.method === 'Target.detachedFromTarget' && subs.has(msg.params?.sessionId)) {
-                subs.delete(msg.params.sessionId)
-            } else if (!msg.sessionId && msg.method === 'Browser.downloadWillBegin') {
-                if (downloadNames.size < 1000) downloadNames.set(msg.params?.guid, msg.params?.suggestedFilename)
-            } else if (!msg.sessionId && msg.method === 'Browser.downloadProgress' && ['completed', 'canceled'].includes(msg.params?.state)) {
-                const guid = msg.params.guid
-                const name = downloadNames.get(guid)
-                downloadNames.delete(guid)
-                if (msg.params.state === 'completed') void deliverDownload(guid, name)
-                else if (/^[A-Za-z0-9-]{8,64}$/.test(String(guid))) void rm(path.join(browserDownloads(), guid), { force: true }).catch(() => {})
-            } else if (msg.method && session && msg.sessionId === session) {
-                for (const fn of listeners.get(msg.method) ?? []) fn(msg.params ?? {})
-            }
+            } else if (msg.method) arrived(msg)
         }
     })
-    /** A step for the browser itself, or with `to` for the page. */
-    const call = (method, params = {}, to = null) => new Promise((resolve, reject) => {
-        if (closed) return reject(new Error('The browser closed.'))
-        const id = ++seq
-        pending.set(id, { resolve, reject })
-        pipe.write(`${JSON.stringify({ id, method, params, ...(to ? { sessionId: to } : {}) })}\0`)
-        setTimeout(() => {
-            if (pending.delete(id)) reject(new Error(`${method} took too long`))
-        }, 30_000)
-    })
+    /** Takes a tab or window into view of the runner; the newest one is the one the next step works on. */
+    const attach = async (target) => {
+        if (pages.has(target)) return
+        const page = { target, session: null, main: null, subs: new Set(), loading: false, loaded: [], dialog: false, lang: null }
+        pages.set(target, page)
+        try {
+            page.session = (await call('Target.attachToTarget', { targetId: target, flatten: true })).sessionId
+            const send = (method, params = {}) => call(method, params, page.session)
+            await send('Page.enable')
+            page.main = (await send('Page.getFrameTree')).frameTree?.frame?.id ?? null
+            await send('Target.setAutoAttach', AUTO_ATTACH).catch(() => send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }))
+            if (!desk) {
+                await send('Emulation.setDeviceMetricsOverride', { ...VIEW, deviceScaleFactor: 1, mobile: false })
+                // New tabs and windows would be out of sight: they open in this one.
+                await send('Page.addScriptToEvaluateOnNewDocument', {
+                    source: "window.open = function (u) { if (u) location.href = u; return window }; document.addEventListener('click', function (e) { var a = e.target && e.target.closest && e.target.closest('a[target]'); if (a) a.removeAttribute('target') }, true)",
+                })
+            }
+            b.page = page
+        } catch (e) {
+            pages.delete(target)
+            throw e
+        }
+    }
     try {
         const { targetInfos = [] } = await call('Target.getTargets')
-        const targetId = targetInfos.find((t) => t.type === 'page')?.targetId ?? (await call('Target.createTarget', { url: 'about:blank' })).targetId
-        session = (await call('Target.attachToTarget', { targetId, flatten: true })).sessionId
+        await attach(targetInfos.find((t) => t.type === 'page')?.targetId ?? (await call('Target.createTarget', { url: 'about:blank' })).targetId)
+        if (desk) await call('Target.setDiscoverTargets', { discover: true, filter: [{ type: 'page' }] })
     } catch (e) {
         stopTree(child)
         throw new Error(closed ? 'The browser stopped right after it started.' : `The browser did not start: ${e.message}`)
     }
-    const send = (method, params = {}) => call(method, params, session)
-    const on = (method, fn) => listeners.set(method, [...(listeners.get(method) ?? []), fn])
-    const b = { child, pipe, call, send, on, session, subs, loading: false, loaded: [], idle: null, main: null, filled: [], filledHosts: new Set() }
-    // Only the page itself loads, not its iframes. A page that changes its address by script
-    // (history.pushState, as most web apps do) starts and stops loading without a load event, so
-    // the stop ends the wait as well; otherwise every later step would wait the full ten seconds.
-    const done = () => {
-        b.loading = false
-        for (const fn of b.loaded.splice(0)) fn()
-    }
-    on('Page.frameStartedLoading', (p) => {
-        if (!b.main || p.frameId === b.main) b.loading = true
-    })
-    on('Page.frameStoppedLoading', (p) => {
-        if (p.frameId === b.main) done()
-    })
-    on('Page.loadEventFired', done)
-    // A dialog would freeze the page: notices are closed, questions answered with no.
-    on('Page.javascriptDialogOpening', (d) => void send('Page.handleJavaScriptDialog', { accept: d.type === 'alert' || d.type === 'beforeunload' }).catch(() => {}))
-    await send('Page.enable')
-    b.main = (await send('Page.getFrameTree')).frameTree?.frame?.id ?? null
-    await send('Emulation.setDeviceMetricsOverride', { ...VIEW, deviceScaleFactor: 1, mobile: false })
-    await send('Target.setAutoAttach', AUTO_ATTACH).catch(() => send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }))
     // Downloads land where commands can work with them: sealed off, in the browser's own folder first, then in ~/Downloads.
     await call('Browser.setDownloadBehavior', vaultIsolated
         ? { behavior: 'allowAndName', downloadPath: browserDownloads(), eventsEnabled: true }
         : { behavior: 'allow', downloadPath: browserDownloads() }).catch(() => {})
-    // New tabs and windows would be out of sight: they open in this one.
-    await send('Page.addScriptToEvaluateOnNewDocument', {
-        source: "window.open = function (u) { if (u) location.href = u; return window }; document.addEventListener('click', function (e) { var a = e.target && e.target.closest && e.target.closest('a[target]'); if (a) a.removeAttribute('target') }, true)",
-    })
+    b.call = call
+    b.send = (method, params = {}) => call(method, params, b.session)
+    /** On the desktop the next step belongs to the tab a person sees, whoever opened or chose it. */
+    b.follow = async () => {
+        if (!desk || pages.size < 2) return
+        const seen = await Promise.all([...pages.values()].filter((p) => p.session).map(async (page) => {
+            if (page.dialog) return { page, rank: 2 }
+            const r = await soon(call('Runtime.evaluate', { expression: 'document.visibilityState === "visible" ? (document.hasFocus() ? 3 : 1) : 0', returnByValue: true }, page.session), 1500)
+            return { page, rank: r?.result?.value ?? 0 }
+        }))
+        const best = seen.sort((x, y) => y.rank - x.rank)[0]
+        if (best?.rank && pages.has(best.page.target)) b.page = best.page
+    }
     return b
 }
 
-async function openBrowser() {
+async function openBrowser(desk = null) {
     if (browser) return browser
-    if (!starting) starting = startBrowser().finally(() => (starting = null))
+    if (!starting) starting = startBrowser(desk).finally(() => (starting = null))
     browser = await starting
     return browser
 }
@@ -1658,10 +1712,10 @@ const LANGS = { de: 'de-DE,de;q=0.9,en;q=0.8', en: 'en-US,en;q=0.9' }
 
 /** Pages answer in the bot's language: a container's Chromium would otherwise always say en-US. */
 async function language(b, lang) {
-    if (!Object.hasOwn(LANGS, lang) || b.lang === lang) return
+    if (!Object.hasOwn(LANGS, lang) || !b.page || b.page.lang === lang) return
     b.userAgent ??= (await b.call('Browser.getVersion')).userAgent
     await b.send('Emulation.setUserAgentOverride', { userAgent: b.userAgent, acceptLanguage: LANGS[lang] })
-    b.lang = lang
+    b.page.lang = lang
 }
 
 /** Waits for a page load the last step started, briefly. */
@@ -1673,6 +1727,7 @@ async function settle(b, ms) {
 }
 
 async function browse(job) {
+    if (canDesk) return deskStep(job)
     const b = await openBrowser()
     clearTimeout(b.idle)
     b.idle = setTimeout(closeBrowser, BROWSER_IDLE_MS)
@@ -1732,10 +1787,409 @@ async function browse(job) {
     if (shot.data.length > 700_000) shot = await send('Page.captureScreenshot', { format: 'jpeg', quality: 30 })
     const where = await send('Runtime.evaluate', { expression: 'JSON.stringify({ url: location.href, title: document.title })', returnByValue: true })
     const page = JSON.parse(String(where.result?.value ?? '{}'))
-    // The address, the title and the text are cleaned of every value from the vault, as [TRESOR:<name>].
-    const used = [...vault.values, ...b.filled]
+    return { content: pageContent(b, page, text), image: shot.data }
+}
+
+/** The address, the title and the text, cleaned of every value from the vault, as [TRESOR:<name>]. */
+function pageContent(b, page, text) {
+    const used = [...vault.values, ...(b?.filled ?? [])]
     const c = (t) => (used.length ? cleanText(t, used) : t)
-    return { content: JSON.stringify({ url: c(String(page.url ?? '')), title: c(String(page.title ?? '').slice(0, 300)), ...(text === undefined ? {} : { text: c(text) }) }), image: shot.data }
+    return JSON.stringify({ url: c(String(page.url ?? '')), title: c(String(page.title ?? '').slice(0, 300)), ...(text === undefined ? {} : { text: c(text) }) })
+}
+
+/* ---------- the desktop ---------- */
+
+// One screen that bots and people both see and use: a window manager, a bar with programs, the browser and
+// LibreOffice. Commands (the user crew) never reach it: the screen asks for a cookie only its two users can
+// read, so no command can photograph it or read what a person types into a login. The browser keeps its own
+// user; everything else on the screen runs as crew-desk and starts from the fixed list here only.
+const DESK_UID = 61001
+const DESK_DIR = '/run/crew-desk'
+const DESK_HOME = '/tmp/crew-desk-home'
+const DESK_TOOLS = ['Xvfb', 'xauth', 'openbox', 'tint2', 'hsetroot', 'xdotool', 'xclip', 'import', 'soffice']
+const canDesk = vaultIsolated && process.platform === 'linux' && existsSync('/etc/chromium/policies/managed/crew.json') && DESK_TOOLS.every((t) => existsSync(`/usr/bin/${t}`))
+const PROGRAMS = { sheets: '--calc', text: '--writer', slides: '--impress' }
+const LAUNCHERS = [
+    ['browser', 'Browser', 'chromium'],
+    ['sheets', 'LibreOffice Calc', 'libreoffice-calc'],
+    ['text', 'LibreOffice Writer', 'libreoffice-writer'],
+    ['slides', 'LibreOffice Impress', 'libreoffice-impress'],
+]
+const X_KEYS = { Enter: 'Return', Tab: 'Tab', Escape: 'Escape', Backspace: 'BackSpace', Delete: 'Delete', Space: 'space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', PageUp: 'Prior', PageDown: 'Next', Home: 'Home', End: 'End' }
+/** Shortcuts: in a document, and the smaller set for the browser (nothing that saves or prints a page). */
+const COMBO = /^(ctrl|shift|alt|ctrl\+shift)\+([a-z0-9]|Enter|Tab|Delete|Home|End|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|F4)$|^F(2|4|5|9|11)$/
+const BROWSER_COMBO = /^(ctrl\+(a|c|f|l|r|t|v|w|x|z|Tab|Home|End)|ctrl\+shift\+(t|Tab)|alt\+Arrow(Left|Right)|shift\+(Tab|Enter|Home|End|Arrow(Up|Down|Left|Right))|F5)$/
+
+let screen = null
+let screenStarting = null
+
+/** The promise's answer, or null when it takes longer or fails. */
+const soon = (promise, ms) => Promise.race([promise.catch(() => null), sleep(ms).then(() => null)])
+const deskUser = (who) => ({ uid: who === 'browser' ? BROWSER_UID : DESK_UID, gid: user.gid })
+const screenEnv = (d, who) => ({ DISPLAY: d.display, XAUTHORITY: path.join(DESK_DIR, `auth-${who}`), LANG: d.lang === 'en' ? 'en_US.UTF-8' : 'de_DE.UTF-8', LANGUAGE: d.lang, TZ: process.env.TZ || 'Europe/Berlin' })
+const programEnv = (d) => ({ PATH: '/usr/local/bin:/usr/bin:/bin', HOME: DESK_HOME, SAL_USE_VCLPLUGIN: 'gtk3', NO_AT_BRIDGE: '1', XDG_RUNTIME_DIR: DESK_HOME, ...screenEnv(d, 'desk') })
+
+/** A short program on the screen, as the browser's user; resolves with its output, never rejects. */
+function onScreen(d, cmd, args, input) {
+    return new Promise((resolve) => {
+        const child = execFile(cmd, args, { ...deskUser('browser'), cwd: '/', env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent', ...screenEnv(d, 'browser') }, timeout: 10_000, maxBuffer: 16 * 1024 * 1024, encoding: 'buffer' }, (e, out) => resolve({ ok: !e, out }))
+        child.stdin?.on('error', () => {})
+        child.stdin?.end(input ?? '')
+    })
+}
+const xdo = (d, ...args) => onScreen(d, 'xdotool', args.map(String))
+
+function stopDesk() {
+    const d = screen
+    screen = null
+    if (!d) return
+    for (const c of d.children) stopTree(c)
+}
+
+const openboxConfig = `<?xml version="1.0"?><openbox_config xmlns="http://openbox.org/3.4/rc">
+<focus><focusNew>yes</focusNew><followMouse>no</followMouse></focus><placement><policy>Smart</policy><center>yes</center></placement>
+<theme><name>Crew</name><titleLayout>NLIMC</titleLayout><font place="ActiveWindow"><name>Inter</name><size>10</size></font><font place="InactiveWindow"><name>Inter</name><size>10</size></font></theme>
+<desktops><number>1</number></desktops><keyboard><keybind key="A-F4"><action name="Close"/></keybind></keyboard>
+<mouse><context name="Titlebar"><mousebind button="Left" action="Drag"><action name="Move"/></mousebind><mousebind button="Left" action="DoubleClick"><action name="ToggleMaximize"/></mousebind></context>
+<context name="Titlebar Top Right Bottom Left TLCorner TRCorner BRCorner BLCorner"><mousebind button="Left" action="Press"><action name="Focus"/><action name="Raise"/></mousebind></context>
+<context name="Top"><mousebind button="Left" action="Drag"><action name="Resize"><edge>top</edge></action></mousebind></context><context name="Bottom"><mousebind button="Left" action="Drag"><action name="Resize"><edge>bottom</edge></action></mousebind></context>
+<context name="Left"><mousebind button="Left" action="Drag"><action name="Resize"><edge>left</edge></action></mousebind></context><context name="Right"><mousebind button="Left" action="Drag"><action name="Resize"><edge>right</edge></action></mousebind></context>
+<context name="TLCorner TRCorner BRCorner BLCorner"><mousebind button="Left" action="Drag"><action name="Resize"/></mousebind></context>
+<context name="Client"><mousebind button="Left" action="Press"><action name="Focus"/><action name="Raise"/></mousebind></context>
+<context name="Iconify"><mousebind button="Left" action="Click"><action name="Iconify"/></mousebind></context><context name="Maximize"><mousebind button="Left" action="Click"><action name="ToggleMaximize"/></mousebind></context><context name="Close"><mousebind button="Left" action="Click"><action name="Close"/></mousebind></context></mouse>
+<applications><application type="normal"><maximized>yes</maximized></application></applications></openbox_config>`
+
+const barConfig = `rounded = 0
+border_width = 0
+background_color = #10161d 100
+border_color = #10161d 0
+rounded = 6
+border_width = 0
+background_color = #ffffff 18
+border_color = #ffffff 0
+rounded = 6
+border_width = 0
+background_color = #ffffff 7
+border_color = #ffffff 0
+panel_items = LTC
+panel_size = 100% 40
+panel_position = bottom center horizontal
+panel_background_id = 1
+panel_padding = 6 5 8
+wm_menu = 0
+panel_layer = normal
+strut_policy = follow_size
+font_shadow = 0
+launcher_padding = 2 0 6
+launcher_icon_size = 26
+launcher_icon_theme = hicolor
+launcher_icon_theme_override = 0
+launcher_tooltip = 1
+startup_notifications = 0
+${LAUNCHERS.map(([id]) => `launcher_item_app = ${DESK_DIR}/${id}.desktop`).join('\n')}
+taskbar_mode = single_desktop
+taskbar_padding = 4 0 4
+taskbar_name = 0
+task_icon = 1
+task_text = 1
+task_centered = 0
+task_maximum_size = 220 30
+task_padding = 8 3 6
+task_font = Inter 9
+task_font_color = #ffffff 75
+task_active_font_color = #ffffff 100
+task_background_id = 3
+task_active_background_id = 2
+mouse_left = toggle_iconify
+mouse_middle = none
+mouse_right = none
+time1_format = %H:%M
+time1_font = Inter Medium 10
+clock_font_color = #ffffff 90
+clock_padding = 8 0
+clock_lclick_command =
+clock_rclick_command =
+tooltip_show_timeout = 0.6
+tooltip_background_id = 1
+tooltip_font_color = #ffffff 100
+tooltip_font = Inter 9
+tooltip_padding = 8 6
+`
+
+/** A root-owned folder in a place everybody may write to; whatever stood there before goes. */
+async function rootFolder(dir, mode, uid = 0) {
+    const st = await lstat(dir).catch(() => null)
+    if (st && (!st.isDirectory() || st.uid !== uid)) await rm(dir, { recursive: true, force: true })
+    await mkdir(dir, { recursive: true })
+    await lchown(dir, uid, uid ? user.gid : 0)
+    await chmod(dir, mode)
+}
+
+async function startDesk(lang) {
+    await rootFolder(DESK_DIR, 0o755)
+    await rootFolder('/tmp/.X11-unix', 0o1777)
+    await rootFolder(DESK_HOME, 0o700, DESK_UID)
+    // Another number each time: a command cannot wait at the address of the next screen.
+    const n = 100 + (randomBytes(2).readUInt16BE() % 30_000)
+    const d = { display: `:${n}`, lang: lang === 'en' ? 'en' : 'de', children: [], used: Date.now() }
+    const cookie = randomBytes(16).toString('hex')
+    for (const who of ['browser', 'desk']) {
+        const file = path.join(DESK_DIR, `auth-${who}`)
+        await rm(file, { force: true })
+        await writeFile(file, '', { mode: 0o600 })
+        // Through its input: a command line can be read by everybody on this computer.
+        await new Promise((resolve, reject) => {
+            const x = execFile('xauth', ['-q', '-f', file], { timeout: 10_000 }, (e) => (e ? reject(new Error('The screen could not be prepared.')) : resolve()))
+            x.stdin.end(`add ${d.display} . ${cookie}\n`)
+        })
+        await lchown(file, deskUser(who).uid, user.gid)
+        await chmod(file, 0o400)
+    }
+    const put = async (name, text) => {
+        await rm(path.join(DESK_DIR, name), { force: true })
+        await writeFile(path.join(DESK_DIR, name), text, { mode: 0o644 })
+    }
+    await put('openbox.xml', openboxConfig)
+    await put('bar', barConfig)
+    // A button only says which program is wanted; the runner starts it (see openProgram).
+    for (const [id, name, icon] of LAUNCHERS) await put(`${id}.desktop`, `[Desktop Entry]\nType=Application\nName=${name}\nIcon=${icon}\nExec=echo crew-open:${id}\n`)
+    const start = (cmd, args, opts) => {
+        const child = spawn(cmd, args, { cwd: '/', detached: true, ...opts })
+        child.on('error', () => {})
+        d.children.push(child)
+        return child
+    }
+    const x = start('Xvfb', [d.display, '-screen', '0', `${VIEW.width}x${VIEW.height}x24`, '-nolisten', 'tcp', '-noreset', '-displayfd', '3', '-auth', path.join(DESK_DIR, 'auth-browser')],
+        { ...deskUser('browser'), env: { PATH: '/usr/bin:/bin' }, stdio: ['ignore', 'ignore', 'ignore', 'pipe'] })
+    const up = await Promise.race([new Promise((r) => x.stdio[3].once('data', () => r(true))), new Promise((r) => x.once('exit', () => r(false))), sleep(15_000).then(() => false)])
+    if (!up) {
+        for (const c of d.children) stopTree(c)
+        throw new Error('The screen of this computer did not start.')
+    }
+    x.on('exit', () => {
+        if (screen !== d) return
+        closeBrowser()
+        stopDesk()
+    })
+    const env = programEnv(d)
+    start('openbox', ['--config-file', path.join(DESK_DIR, 'openbox.xml')], { ...deskUser('desk'), env, stdio: 'ignore' })
+    await onScreen(d, 'hsetroot', ['-cover', '/usr/share/crew-wallpaper.png'])
+    const bar = start('tint2', ['-c', path.join(DESK_DIR, 'bar')], { ...deskUser('desk'), env, stdio: ['ignore', 'pipe', 'ignore'] })
+    bar.stdout.setEncoding('utf8')
+    bar.stdout.on('data', (t) => {
+        for (const [, id] of t.matchAll(/^crew-open:([a-z]+)$/gm)) void openProgram(d, id).catch(() => {})
+    })
+    // Files made before the desktop came belong to commands alone; its programs save into the same folders.
+    void asCommands(['find', '.', '-mindepth', '1', '-name', '.*', '-prune', '-o', '-user', runAs, '(', '-type', 'd', '-o', '-type', 'f', ')', '!', '-perm', '-g+w', '-exec', 'chmod', 'g+w', '{}', '+'])
+    for (let i = 0; i < 40 && !(await xdo(d, 'search', '--onlyvisible', '--class', 'tint2')).ok; i++) await sleep(100)
+    await sleep(300)
+    return d
+}
+
+async function openDesk(lang) {
+    if (screen) return screen
+    if (!screenStarting) screenStarting = startDesk(lang).then((d) => (screen = d)).finally(() => (screenStarting = null))
+    return screenStarting
+}
+
+const toFront = async (d, b) => {
+    await b.send('Page.bringToFront').catch(() => {})
+    await xdo(d, 'search', '--onlyvisible', '--class', 'chromium', 'windowactivate')
+}
+
+/** Opens one of the desktop's programs, with a file from the working folder if one is named. */
+async function openProgram(d, id, file) {
+    if (id === 'browser') {
+        const b = await openBrowser(d)
+        await toFront(d, b)
+        return
+    }
+    if (!Object.hasOwn(PROGRAMS, id)) throw new Error(`Unknown program ${String(id).slice(0, 20)}`)
+    let target = null
+    if (file) {
+        target = await inside(String(file))
+        if (!(await stat(target).catch(() => null))?.isFile()) throw new Error(`${String(file).slice(0, 200)} does not exist.`)
+    }
+    const before = (await xdo(d, 'search', '--onlyvisible', '--class', 'libreoffice')).out.toString()
+    const child = spawn('soffice', ['--nologo', '--norestore', '--nofirststartwizard', ...(target ? [target] : [PROGRAMS[id]])], { ...deskUser('desk'), cwd: workdir, env: programEnv(d), stdio: 'ignore', detached: true })
+    child.on('error', () => {})
+    d.children.push(child)
+    child.on('exit', () => (d.children = d.children.filter((c) => c !== child)))
+    for (let i = 0; i < 80; i++) {
+        await sleep(250)
+        if ((await xdo(d, 'search', '--onlyvisible', '--class', 'libreoffice')).out.toString() !== before) break
+    }
+    await sleep(1200)
+}
+
+/** Whether the window that has the keyboard is the browser's. */
+async function browserInFront(d) {
+    if (!browser?.desk) return false
+    const pid = Number((await xdo(d, 'getactivewindow', 'getwindowpid')).out.toString().trim())
+    return !pid ? null : pid === browser.child.pid
+}
+
+/** A value the vault filled in never rests in the clipboard: from there it could be pasted where it is readable. */
+async function sweepClipboard(d) {
+    const values = [...vault.values, ...(browser?.filled ?? [])].map((x) => x.value).filter((v) => typeof v === 'string' && v.length >= 4)
+    if (!values.length) return
+    for (const which of ['clipboard', 'primary']) {
+        const r = await soon(onScreen(d, 'xclip', ['-o', '-selection', which]), 1500)
+        const text = r?.out?.toString('utf8') ?? ''
+        if (text && values.some((v) => text.includes(v))) await copy(d, which, '')
+    }
+}
+
+/** Puts text into the clipboard. xclip stays behind to hand it out and ends when the next copy comes. */
+function copy(d, which, text) {
+    return new Promise((resolve) => {
+        const c = spawn('xclip', ['-i', '-selection', which], { ...deskUser('browser'), cwd: '/', env: { PATH: '/usr/bin:/bin', ...screenEnv(d, 'browser') }, stdio: ['pipe', 'ignore', 'ignore'] })
+        c.on('error', resolve)
+        c.on('exit', resolve)
+        c.stdin.on('error', () => {})
+        c.stdin.end(text)
+    })
+}
+
+/** Types where the keyboard is: into the page directly, elsewhere as keys, and what has no key through the clipboard. */
+async function typeOn(d, text) {
+    const b = browser
+    if (b && !b.page?.dialog && (await browserInFront(d))) {
+        const r = await soon(b.send('Runtime.evaluate', { expression: 'document.hasFocus()', returnByValue: true }), 1500)
+        if (r?.result?.value) return void (await b.send('Input.insertText', { text }))
+    }
+    if (text.length <= 400 && /^[\x20-\x7e\n\t]*$/.test(text)) return void (await onScreen(d, 'xdotool', ['type', '--clearmodifiers', '--delay', '6', '--file', '-'], text))
+    await copy(d, 'clipboard', text)
+    await xdo(d, 'key', '--clearmodifiers', 'ctrl+v')
+    await sleep(250)
+    await copy(d, 'clipboard', '')
+}
+
+/** Waits until a page has its text. The very first one can report the end of the empty page before it as its own. */
+async function written(b) {
+    for (let i = 0; i < 15 && b?.page && !b.page.dialog; i++) {
+        const r = await soon(b.send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }), 1500)
+        if (r?.result?.value && r.result.value !== 'loading') return
+        await sleep(200)
+    }
+}
+
+/** One step on the desktop; its picture is the whole screen, for the bot as for the people. */
+async function deskStep(job) {
+    const d = await openDesk(job.lang)
+    d.used = Date.now()
+    const action = String(job.action)
+    const at = (v, max) => Math.max(0, Math.min(max - 1, Math.round(Number(v) || 0)))
+    const x = at(job.x, VIEW.width)
+    const y = at(job.y, VIEW.height)
+    let text
+    const web = ['open', 'back', 'read', 'fill'].includes(action)
+    if (web && !browser) await openProgram(d, 'browser')
+    let b = browser
+    if (b) {
+        clearTimeout(b.idle)
+        b.idle = setTimeout(closeBrowser, BROWSER_IDLE_MS)
+        await b.follow()
+        if (job.lang && !b.page?.dialog) await soon(language(b, job.lang), 3000)
+    }
+    await sweepClipboard(d)
+    /** While a filled value stands in a page, nothing may carry it out of its field. */
+    const guard = async (what) => {
+        if (b?.filled.length && (await browserInFront(d)) !== false) throw new Error(`${what} is not possible in the browser after a value from the vault was filled in.`)
+    }
+    const press = async (combo) => xdo(d, 'key', '--clearmodifiers', combo.split('+').map((k) => X_KEYS[k] ?? k).join('+'))
+    let wait = 500
+    if (action === 'open') {
+        let u = String(job.url ?? '').trim()
+        if (!/^[a-z][a-z0-9+.-]*:/i.test(u)) u = `https://${u}`
+        if (!/^https?:\/\//i.test(u)) throw new Error('The browser opens http and https addresses only.')
+        await toFront(d, b)
+        b.loading = true
+        const r = await b.send('Page.navigate', { url: u })
+        if (r.errorText) {
+            b.loading = false
+            throw new Error(`${u} did not open: ${r.errorText}`)
+        }
+        wait = 300
+    } else if (['click', 'double_click', 'right_click'].includes(action)) {
+        if (action === 'right_click') await guard('A right click')
+        await xdo(d, 'mousemove', x, y, 'click', ...(action === 'double_click' ? ['--repeat', 2, '--delay', 90] : []), action === 'right_click' ? 3 : 1)
+    } else if (action === 'drag') {
+        await guard('Dragging')
+        const tx = at(job.toX, VIEW.width)
+        const ty = at(job.toY, VIEW.height)
+        await xdo(d, 'mousemove', x, y, 'mousedown', 1)
+        for (let i = 1; i <= 8; i++) {
+            await xdo(d, 'mousemove', Math.round(x + ((tx - x) * i) / 8), Math.round(y + ((ty - y) * i) / 8))
+            await sleep(25)
+        }
+        await xdo(d, 'mouseup', 1)
+    } else if (action === 'type') {
+        await typeOn(d, String(job.text ?? ''))
+        wait = 300
+    } else if (action === 'key') {
+        const key = String(job.key)
+        if (!Object.hasOwn(X_KEYS, key)) {
+            if (!COMBO.test(key)) throw new Error(`Unknown key ${key.slice(0, 20)}`)
+            if ((await browserInFront(d)) !== false && b && !BROWSER_COMBO.test(key)) throw new Error(`${key} does not work in the browser.`)
+        }
+        await press(key)
+    } else if (action === 'scroll') {
+        const dy = Math.max(-5000, Math.min(5000, Number(job.dy) || 600))
+        const place = job.x === undefined || job.y === undefined ? [VIEW.width / 2, VIEW.height / 2] : [x, y]
+        await xdo(d, 'mousemove', ...place, 'click', '--repeat', Math.max(1, Math.round(Math.abs(dy) / 100)), '--delay', 12, dy < 0 ? 4 : 5)
+    } else if (action === 'back') {
+        await toFront(d, b)
+        const h = await b.send('Page.getNavigationHistory')
+        if (h.currentIndex > 0) {
+            b.loading = true
+            await b.send('Page.navigateToHistoryEntry', { entryId: h.entries[h.currentIndex - 1].id })
+        }
+    } else if (action === 'read') {
+        await toFront(d, b)
+        await written(b)
+        const r = b.page.dialog ? null : await b.send('Runtime.evaluate', { expression: 'document.body ? document.body.innerText : ""', returnByValue: true })
+        text = String(r?.result?.value ?? '').slice(0, 100_000)
+        wait = 100
+    } else if (action === 'fill') {
+        await toFront(d, b)
+        await fillField(b, job)
+        wait = 200
+    } else if (action === 'start') {
+        await openProgram(d, String(job.program), job.file)
+        b = browser
+    } else if (action === 'look') wait = 0
+    else throw new Error(`Unknown action ${action.slice(0, 20)}`)
+    if (browser?.page) await settle(browser, wait)
+    else await sleep(wait)
+    if (action === 'open' || action === 'back') await written(browser)
+    if (action !== 'look') await sweepClipboard(d)
+    return deskAnswer(d, text)
+}
+
+/** The screen as it is now, and what stands in front: the page's address and title, or the window's name. */
+async function deskAnswer(d, text) {
+    const b = browser
+    if (b) {
+        await b.follow()
+        if (b.filled.length && !b.page?.dialog) {
+            await soon(maskFilled(b), 3000)
+            // The mask counts once it is painted: the picture is of the screen, not of the page.
+            await soon(b.send('Runtime.evaluate', { expression: 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))', awaitPromise: true }), 600)
+            await sleep(60)
+        }
+    }
+    const shoot = async (quality) => (await onScreen(d, 'import', ['-silent', '-window', 'root', '-quality', String(quality), 'jpeg:-'])).out.toString('base64')
+    let image = await shoot(72)
+    if (image.length > 700_000) image = await shoot(40)
+    if (!image) throw new Error('The screen sent no picture.')
+    let page = { url: '', title: '' }
+    const front = b ? await browserInFront(d) : false
+    if (b?.page && front !== false) {
+        const info = (await soon(b.call('Target.getTargetInfo', { targetId: b.page.target }), 2000))?.targetInfo
+        if (info) page = { url: info.url === 'about:blank' ? '' : info.url, title: info.title === 'about:blank' ? '' : info.title }
+    } else page.title = (await xdo(d, 'getactivewindow', 'getwindowname')).out.toString().trim()
+    return { content: pageContent(b, page, text), image }
 }
 
 async function handle(job) {
@@ -1768,6 +2222,7 @@ async function main() {
     await startVault()
     const info = { version: VERSION, os: process.platform, arch: process.arch, hostname: os.hostname().slice(0, 120), cpus: os.cpus().length, memoryGb: Math.round(os.totalmem() / 2 ** 30), docker: inDocker }
     // Where the app seals vault entries for this computer: only the public half of the key leaves it.
+    if (canDesk) info.desktop = true
     if (vault.ready) info.vault = { publicKey: vault.publicRaw.toString('base64url'), keyId: vault.keyId }
     for (let i = 0; ; i++) {
         const res = await post('/runner/hello', info)
@@ -1788,7 +2243,7 @@ async function main() {
     for (;;) {
         // An update takes over only between jobs and with the browser closed (it closes itself when idle):
         // no job is cut off and no page a person is steering goes away.
-        if (update.ready && running === 0 && !browser && !starting) {
+        if (update.ready && running === 0 && !browser && !starting && !(screen && Date.now() - screen.used < 30 * 60_000)) {
             const next = update.ready
             update.ready = null
             if (await handOff(next)) return
